@@ -168,6 +168,16 @@
       <p id="import-message" class="small" role="status"></p>
     </div>
   </section>
+
+  <!-- 進捗インポートの上書き確認（ネイティブ <dialog>、app.js の confirmImportOverwrite が開く） -->
+  <dialog id="import-confirm-dialog" class="confirm-dialog" aria-labelledby="import-confirm-title">
+    <h2 id="import-confirm-title">学習ログを置き換えますか？</h2>
+    <p>現在の進捗と学習記録を、読み込むファイルの内容で置き換えます。よろしいですか？</p>
+    <form method="dialog" class="dialog-actions">
+      <button class="btn" value="cancel" autofocus>キャンセル</button>
+      <button class="btn primary" value="replace">置き換える</button>
+    </form>
+  </dialog>
 </main>
 
 <nav class="tabbar">

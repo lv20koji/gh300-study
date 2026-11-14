@@ -296,13 +296,27 @@ function wrongQuestions(pack) {
 // 画面遷移
 // ============================================================
 const screens = ["portal", "subject", "practice", "done", "stats", "note"];
-function showScreen(name) {
+function applyScreen(name) {
   for (const s of screens) {
     document.getElementById(`screen-${s}`).hidden = s !== name;
   }
   document.getElementById("tab-home").classList.toggle("active", name === "portal" || name === "subject" || name === "note");
   document.getElementById("tab-stats").classList.toggle("active", name === "stats");
   window.scrollTo(0, 0);
+}
+// 画面切り替えは View Transitions で包む（modern-web-guidance: same-document-transitions）。
+// 未対応ブラウザと prefers-reduced-motion 時はアニメーションなしの即時切り替えにフォールバックする。
+// VT中は body.vt-active で既存の screen-in アニメーションを抑止し、二重アニメーションを防ぐ（style.css）。
+function showScreen(name) {
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!document.startViewTransition || reduceMotion) {
+    applyScreen(name);
+    return;
+  }
+  document.body.classList.add("vt-active");
+  const transition = document.startViewTransition(() => applyScreen(name));
+  const cleanup = () => document.body.classList.remove("vt-active");
+  transition.finished.then(cleanup, cleanup);
 }
 
 // ============================================================
@@ -1273,9 +1287,31 @@ function applyImport(pack, block) {
   Store.saveSubject(pack.id);
 }
 
+// インポートの上書き確認はネイティブ <dialog> で行う（modern-web-guidance: dialog）。
+// showModal() がフォーカス管理・Esc での閉じ・背景の inert 化を担うため、
+// role / aria-modal / フォーカストラップ / Esc ハンドラは付けない。
+// 結果は <form method="dialog"> のボタンの value を dialog.returnValue で受け取る。
+function confirmImportOverwrite() {
+  const dialog = document.getElementById("import-confirm-dialog");
+  if (!dialog || typeof dialog.showModal !== "function") {
+    // <dialog> 非対応環境向けフォールバック（従来の confirm）
+    return Promise.resolve(window.confirm("現在の進捗と学習記録を、読み込むファイルの内容で置き換えます。よろしいですか？"));
+  }
+  return new Promise((resolve) => {
+    const onClose = () => {
+      dialog.removeEventListener("close", onClose);
+      const ok = dialog.returnValue === "replace";
+      dialog.returnValue = ""; // 次回に前回の値が残らないようリセットする
+      resolve(ok);
+    };
+    dialog.addEventListener("close", onClose);
+    dialog.showModal();
+  });
+}
+
 function importJSON(file) {
   const message = document.getElementById("import-message");
-  file.text().then((text) => {
+  file.text().then(async (text) => {
     let payload;
     try {
       payload = JSON.parse(text);
@@ -1298,7 +1334,7 @@ function importJSON(file) {
       message.textContent = "読み込みに失敗しました：学習ログの形式ではないようです。";
       return;
     }
-    if (!window.confirm("現在の進捗と学習記録を、読み込むファイルの内容で置き換えます。よろしいですか？")) {
+    if (!(await confirmImportOverwrite())) {
       return;
     }
     let totalProgress = 0, totalSessions = 0;

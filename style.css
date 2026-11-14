@@ -243,6 +243,36 @@ button.row .value::after { content: " ›"; }
   .streak-line strong { transform: none; }
 }
 
+/* ===== 画面遷移（View Transitions / modern-web-guidance: same-document-transitions） ===== */
+/* VT中は既存の screen-in を抑止し、スナップショットのクロスフェードと二重に効かせない */
+body.vt-active .screen:not([hidden]) { animation: none; }
+::view-transition-old(root),
+::view-transition-new(root) { animation-duration: 0.28s; }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+/* ===== 確認ダイアログ（ネイティブ <dialog> / modern-web-guidance: dialog） ===== */
+.confirm-dialog {
+  border: 1px solid var(--separator);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--text);
+  padding: 20px;
+  max-width: min(420px, calc(100vw - 32px));
+}
+.confirm-dialog h2 { margin-top: 0; font-size: 1.1rem; }
+.confirm-dialog p { line-height: 1.6; }
+.confirm-dialog::backdrop { background: rgba(32, 36, 44, 0.45); }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+/* モーダル表示中、背後のページへスクロールを伝播させない（ガイド指定の必須指定） */
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
+
 /* ===== 学習の記録（ストリーク・カレンダー・フォーキャスト） ===== */
 .activity-card h2 { margin-top: 0; font-size: 1.05rem; }
 .streak-line { font-size: 1.05rem; margin: 4px 0 12px; }
