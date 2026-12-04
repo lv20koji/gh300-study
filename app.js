@@ -27,6 +27,14 @@ const TEST_SIZE = 10;
 const WEAK_SIZE = 20;
 const FLASH_SIZE = 20;
 const NOTE_SIZE = 30;
+// セッション履歴の上限。1件≒190B換算で5,000件でも約1MBに収まり、
+// localStorage の上限（一般に5MB）に対して進捗データ分を除いても余裕がある。
+// 到達時は古いものから捨てる（記録画面・累計は直近5,000件分までになる）。
+const MAX_SESSIONS = 5000;
+
+function trimSessions(sessions) {
+  return sessions.length > MAX_SESSIONS ? sessions.slice(sessions.length - MAX_SESSIONS) : sessions;
+}
 
 // ============================================================
 // SRS（SM-2）— v1と同一ルール
@@ -108,8 +116,19 @@ const Store = {
   saveSubject(id) {
     const d = this.data[id];
     if (!d) return;
-    localStorage.setItem(LS2_PROGRESS(id), JSON.stringify(d.progress));
-    localStorage.setItem(LS2_SESSIONS(id), JSON.stringify(d.sessions));
+    try {
+      localStorage.setItem(LS2_PROGRESS(id), JSON.stringify(d.progress));
+      localStorage.setItem(LS2_SESSIONS(id), JSON.stringify(d.sessions));
+    } catch {
+      // 保存に失敗しても学習フローは止めない。セッションを直近1,000件に
+      // 削って1回だけ再試行し、それでも駄目ならメモリ上の状態を正として
+      // 続行する（次の保存タイミングで再挑戦される）。
+      try {
+        d.sessions = d.sessions.slice(-1000);
+        localStorage.setItem(LS2_PROGRESS(id), JSON.stringify(d.progress));
+        localStorage.setItem(LS2_SESSIONS(id), JSON.stringify(d.sessions));
+      } catch { /* メモリ上の状態で続行 */ }
+    }
   },
 
   save() { if (cur) this.saveSubject(cur.id); },
@@ -264,9 +283,17 @@ function forecastCounts() {
 // ============================================================
 const LS_EXAMDATE = (id) => `studyapp.examdate.v3.${id}`;
 
+// 形式だけでなく実在する日付かまで確認する（13月40日などを弾く）
+function isValidDateStr(v) {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const [y, m, d] = v.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
 function examDateOf(pack) {
   const raw = localStorage.getItem(LS_EXAMDATE(pack.id));
-  if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
+  if (!raw || !isValidDateStr(raw)) return null;
   return raw;
 }
 
@@ -977,13 +1004,15 @@ const Practice = {
     const endedAt = new Date();
     const seconds = Math.floor((endedAt - this.startedAt) / 1000);
     if (this.answered > 0 && seconds >= 30) {
-      Store.data[cur.id].sessions.push({
+      const d = Store.data[cur.id];
+      d.sessions.push({
         startedAt: this.startedAt.toISOString(),
         endedAt: endedAt.toISOString(),
         durationSeconds: seconds,
         mode: this.mode,
         questionsAnswered: this.answered,
       });
+      d.sessions = trimSessions(d.sessions);
       Store.save();
     }
     this.startedAt = null;
@@ -1002,7 +1031,12 @@ const Practice = {
   quit() {
     this.stopTimer();
     if (this.mode === "test") {
-      // ミニテストを途中で終了した場合は、回答済みの分だけ回数を記録する
+      // ミニテストを途中で終了した場合は、回答済みの分だけ回数を記録する。
+      // 表示中の問題で選択済み（「次へ」未押下）の分も、確定扱いで含める
+      if (this.selected !== null && this.answers[this.index] === undefined) {
+        this.answers[this.index] = this.selected;
+        this.answered += 1;
+      }
       const d = Store.data[cur.id];
       this.answers.forEach((sel, i) => {
         if (sel === undefined) return;
@@ -1267,22 +1301,62 @@ async function exportJSON() {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+// 読み込みは「自前の書き出しが生成し得る値」だけを受け付ける。
+// 壊れた値・範囲外の値は項目ごとに無害化し、パックに無い問題IDは保持しない
+// （壊れた dueDate で復習が永久に止まる、easeFactor の NaN で評価が例外に
+// なる、といった保存データ起点の停止を防ぐため）。
+function numOr(value, fallback, min) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(min, value) : fallback;
+}
+
+function dateISOOr(value, fallback) {
+  if (typeof value !== "string") return fallback;
+  const t = new Date(value);
+  return Number.isNaN(t.getTime()) ? fallback : t.toISOString();
+}
+
+function sanitizeProgressEntry(p, pack) {
+  if (!p || typeof p !== "object") return null;
+  const q = pack.questions.find((x) => x.id === p.questionID);
+  if (!q) return null; // パックに無い問題は対象外（集計にも混ぜない）
+  return {
+    questionID: q.id,
+    domain: q.domain,
+    easeFactor: numOr(p.easeFactor, SRS.INITIAL_EASE, SRS.MIN_EASE),
+    intervalDays: Math.floor(numOr(p.intervalDays, 0, 0)),
+    repetitions: Math.floor(numOr(p.repetitions, 0, 0)),
+    dueDate: dateISOOr(p.dueDate, SRS.startOfDay(new Date()).toISOString()),
+    correctCount: Math.floor(numOr(p.correctCount, 0, 0)),
+    wrongCount: Math.floor(numOr(p.wrongCount, 0, 0)),
+    lastReviewedAt: p.lastReviewedAt == null ? null : dateISOOr(p.lastReviewedAt, null),
+  };
+}
+
+function sanitizeSession(s) {
+  if (!s || typeof s !== "object") return null;
+  const start = new Date(s.startedAt);
+  if (Number.isNaN(start.getTime())) return null;
+  const end = new Date(s.endedAt);
+  return {
+    startedAt: start.toISOString(),
+    endedAt: Number.isNaN(end.getTime()) ? start.toISOString() : end.toISOString(),
+    durationSeconds: Math.floor(numOr(s.durationSeconds, 0, 0)),
+    mode: typeof s.mode === "string" ? s.mode : "practice",
+    questionsAnswered: Math.floor(numOr(s.questionsAnswered, 0, 0)),
+  };
+}
+
 function applyImport(pack, block) {
   const progress = {};
   for (const p of block.progress) {
-    progress[p.questionID] = {
-      questionID: p.questionID,
-      domain: p.domain,
-      easeFactor: p.easeFactor ?? SRS.INITIAL_EASE,
-      intervalDays: p.intervalDays ?? 0,
-      repetitions: p.repetitions ?? 0,
-      dueDate: p.dueDate,
-      correctCount: p.correctCount ?? 0,
-      wrongCount: p.wrongCount ?? 0,
-      lastReviewedAt: p.lastReviewedAt ?? null,
-    };
+    const entry = sanitizeProgressEntry(p, pack);
+    if (entry) progress[entry.questionID] = entry;
   }
-  Store.data[pack.id] = { progress, sessions: Array.isArray(block.sessions) ? block.sessions : [] };
+  const sessions = (Array.isArray(block.sessions) ? block.sessions : [])
+    .map(sanitizeSession)
+    .filter(Boolean)
+    .sort((a, b) => new Date(a.startedAt) - new Date(b.startedAt));
+  Store.data[pack.id] = { progress, sessions: trimSessions(sessions) };
   Store.seed(pack);
   Store.saveSubject(pack.id);
 }
@@ -1388,7 +1462,7 @@ document.getElementById("btn-back-subject").addEventListener("click", () => { re
 document.getElementById("btn-note-review-all").addEventListener("click", () => startNoteReview());
 document.getElementById("exam-date-input").addEventListener("change", (e) => {
   const v = e.target.value;
-  if (v && /^\d{4}-\d{2}-\d{2}$/.test(v)) localStorage.setItem(LS_EXAMDATE(cur.id), v);
+  if (v && isValidDateStr(v)) localStorage.setItem(LS_EXAMDATE(cur.id), v);
   else localStorage.removeItem(LS_EXAMDATE(cur.id));
   renderExamCard();
   renderPortal();
